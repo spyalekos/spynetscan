@@ -1,9 +1,11 @@
+import asyncio
 import socket
 import subprocess
 import platform
 import ipaddress
 import concurrent.futures
-from typing import List, Dict, Tuple, Callable
+import time
+from typing import List, Dict, Tuple, Callable, Awaitable, Union
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -219,6 +221,70 @@ def resolve_hostname(ip: str) -> str:
     except Exception:
         return "Unknown"
 
+
+async def async_ping_ip(ip: str, timeout: float = 1.0) -> Tuple[bool, float]:
+    """Asynchronously pings a single IP without blocking the event loop."""
+    if IS_WINDOWS:
+        timeout_ms = int(timeout * 1000)
+        cmd = ["ping", "-n", "1", "-w", str(timeout_ms), ip]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    else:
+        timeout_sec = max(1, int(timeout))
+        cmd = ["ping", "-c", "1", "-W", str(timeout_sec), ip]
+        creationflags = 0
+
+    proc = None
+    try:
+        start_time = time.perf_counter()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=timeout + 1.0)
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        return (proc.returncode == 0, round(duration_ms, 1))
+    except Exception:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return (False, 0.0)
+
+
+async def async_scan_port(ip: str, port: int, timeout: float = 0.5) -> bool:
+    """Asynchronously checks if a TCP port is open using asyncio sockets."""
+    writer = None
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, port),
+            timeout=timeout,
+        )
+        return True
+    except Exception:
+        return False
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+async def async_resolve_hostname(ip: str) -> str:
+    """Asynchronously performs reverse DNS lookup with a 1s timeout."""
+    try:
+        name, _, _ = await asyncio.wait_for(
+            asyncio.to_thread(socket.gethostbyaddr, ip),
+            timeout=1.0,
+        )
+        return name
+    except Exception:
+        return "Unknown"
+
 class NetworkScanner:
     """Handles concurrent network scanning of IPs and ports."""
     
@@ -347,3 +413,96 @@ class NetworkScanner:
                 progress_callback(completed, total_ips, ip)
                 
         self.is_running = False
+
+    async def scan_network_async(
+        self,
+        ips: List[str],
+        ports_to_scan: List[int],
+        scan_mode: str,
+        progress_callback: Callable[[int, int, str], Awaitable[None]],
+        host_found_callback: Callable[[dict], Awaitable[None]],
+    ):
+        """Runs the scan loop asynchronously with bounded concurrency."""
+        self.is_running = True
+        self.cancel_requested = False
+
+        total_ips = len(ips)
+        if total_ips == 0:
+            self.is_running = False
+            return
+
+        # Keep Windows subprocess concurrency gentle so the OS and cursor stay responsive
+        max_hosts = min(15 if IS_WINDOWS else 30, total_ips)
+        host_sem = asyncio.Semaphore(max_hosts)
+        port_sem = asyncio.Semaphore(15)
+
+        async def scan_host_async(ip: str) -> dict:
+            if self.cancel_requested:
+                return {"ip": ip, "active": False, "skipped": True}
+
+            async with host_sem:
+                if self.cancel_requested:
+                    return {"ip": ip, "active": False, "skipped": True}
+
+                active = False
+                rtt = 0.0
+                open_ports = []
+
+                if scan_mode in ("ping", "full"):
+                    active, rtt = await async_ping_ip(ip, timeout=1.0)
+
+                if not active and scan_mode in ("port_probe", "full"):
+                    for p in (80, 443, 22, 445, 3389):
+                        if self.cancel_requested:
+                            break
+                        if await async_scan_port(ip, p, timeout=0.3):
+                            active = True
+                            open_ports.append(p)
+                            break
+
+                if active and not self.cancel_requested:
+                    hostname = await async_resolve_hostname(ip)
+                    ports_to_check = [p for p in ports_to_scan if p not in open_ports]
+
+                    async def check_port(p: int):
+                        if self.cancel_requested:
+                            return
+                        async with port_sem:
+                            if not self.cancel_requested and await async_scan_port(ip, p, timeout=0.4):
+                                open_ports.append(p)
+
+                    if ports_to_check:
+                        await asyncio.gather(*(check_port(p) for p in ports_to_check))
+
+                    open_ports.sort()
+                    ports_info = [
+                        {"port": p, "service": COMMON_PORTS.get(p, "Unknown")}
+                        for p in open_ports
+                    ]
+                    return {
+                        "ip": ip,
+                        "active": True,
+                        "hostname": hostname,
+                        "rtt": rtt if rtt > 0 else None,
+                        "ports": ports_info,
+                    }
+
+                return {"ip": ip, "active": False}
+
+        completed = 0
+
+        async def run_one(ip: str):
+            nonlocal completed
+            result = await scan_host_async(ip)
+            if self.cancel_requested:
+                return
+            completed += 1
+            if result.get("active"):
+                await host_found_callback(result)
+            await progress_callback(completed, total_ips, ip)
+
+        tasks = [asyncio.create_task(run_one(ip)) for ip in ips]
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self.is_running = False

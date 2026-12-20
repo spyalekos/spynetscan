@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import scanner
 
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 
 # Localization strings
 TRANSLATIONS = {
@@ -116,6 +116,7 @@ class SpyNetScanApp:
         self.discovered_hosts = []  # List of discovered host dicts
         self.all_ips_to_scan = []
         self.scan_thread = None
+        self._last_progress_update = 0.0
         
         # UI controls references
         self.header_subtitle = None
@@ -760,6 +761,10 @@ class SpyNetScanApp:
         self.page.update()
 
     async def update_progress_async(self, current, total, current_ip):
+        now = time.monotonic()
+        if current < total and (now - self._last_progress_update) < 0.08:
+            return
+        self._last_progress_update = now
         pct = current / total
         self.progress_bar.value = pct
         self.status_text.value = self.t("status_scanning", current, total, current_ip)
@@ -834,32 +839,28 @@ class SpyNetScanApp:
         self.save_settings()
         self.page.update()
         
-        # Define background task worker
-        def worker():
-            start_time = time.time()
-            
-            def progress_cb(current, total, current_ip):
-                self.page.run_task(self.update_progress_async, current, total, current_ip)
-                
-            def host_found_cb(host_info):
-                self.page.run_task(self.host_found_async, host_info)
-                
-            # Run scan
-            self.scanner_backend.scan_network(
-                ips=self.all_ips_to_scan,
-                ports_to_scan=target_ports,
-                scan_mode=scan_mode,
-                progress_callback=progress_cb,
-                host_found_callback=host_found_cb
-            )
-            
-            # Scan completed or cancelled
-            elapsed = time.time() - start_time
-            self.page.run_task(self.scan_completed_async, elapsed)
+        self._last_progress_update = 0.0
+        self.page.run_task(self.run_scan_async, target_ports, scan_mode)
 
-        # Start thread
-        self.scan_thread = threading.Thread(target=worker, daemon=True)
-        self.scan_thread.start()
+    async def run_scan_async(self, target_ports, scan_mode):
+        start_time = time.time()
+
+        async def progress_cb(current, total, current_ip):
+            await self.update_progress_async(current, total, current_ip)
+
+        async def host_found_cb(host_info):
+            await self.host_found_async(host_info)
+
+        await self.scanner_backend.scan_network_async(
+            ips=self.all_ips_to_scan,
+            ports_to_scan=target_ports,
+            scan_mode=scan_mode,
+            progress_callback=progress_cb,
+            host_found_callback=host_found_cb,
+        )
+
+        elapsed = time.time() - start_time
+        await self.scan_completed_async(elapsed)
 
     def cancel_scan(self, e):
         self.status_text.value = self.t("status_cancelled", len(self.discovered_hosts))
