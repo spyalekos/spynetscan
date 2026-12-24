@@ -1,6 +1,6 @@
 [project]
 name = "SpyNetScan"
-version = "1.1.5"
+version = "1.1.7"
 description = "A Python/Flet local network IP and Port scanner"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,13 +15,15 @@ dependencies = [
 dev = [
     "pyinstaller>=6.21.0",
     "flet-desktop>=0.85.3",
+    "flet-cli>=0.85.3",
 ]
 
 [tool.flet]
 org = "gr.spyalekos"
 product = "SpyNetScan"
-company = "spyalekos"
-copyright = "Copyright (C) 2026 by Spyalekos"
+company = "SpyAlekos"
+copyright = "Copyright (C) 2026 SpyAlekos"
+build_number = 2003
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
@@ -30,3 +32,6 @@ copyright = "Copyright (C) 2026 by Spyalekos"
 
 [tool.flet.app]
 path = "."
+
+[tool.flet.windows]
+impeller = false

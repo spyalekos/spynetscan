@@ -1,6 +1,8 @@
 import asyncio
+import os
 import socket
 import subprocess
+import sys
 import platform
 import ipaddress
 import concurrent.futures
@@ -8,6 +10,7 @@ import time
 from typing import List, Dict, Tuple, Callable, Awaitable, Union
 
 IS_WINDOWS = platform.system() == "Windows"
+IS_ANDROID = sys.platform == "android" or os.path.exists("/system/bin/app_process")
 
 COMMON_PORTS = {
     21: "FTP",
@@ -222,8 +225,40 @@ def resolve_hostname(ip: str) -> str:
         return "Unknown"
 
 
+async def async_tcp_ping(ip: str, timeout: float = 1.0) -> Tuple[bool, float]:
+    """Probes a host using a non-blocking TCP connection (no fork/subprocess).
+
+    On a LAN, both a successful connect and ConnectionRefusedError (TCP RST)
+    prove the host is online and give an accurate RTT.
+    """
+    start_time = time.perf_counter()
+    writer = None
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, 80),
+            timeout=timeout,
+        )
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        return (True, round(duration_ms, 1))
+    except ConnectionRefusedError:
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        return (True, round(duration_ms, 1))
+    except Exception:
+        return (False, 0.0)
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
 async def async_ping_ip(ip: str, timeout: float = 1.0) -> Tuple[bool, float]:
     """Asynchronously pings a single IP without blocking the event loop."""
+    if IS_ANDROID:
+        return await async_tcp_ping(ip, timeout=timeout)
+
     if IS_WINDOWS:
         timeout_ms = int(timeout * 1000)
         cmd = ["ping", "-n", "1", "-w", str(timeout_ms), ip]
@@ -421,6 +456,7 @@ class NetworkScanner:
         scan_mode: str,
         progress_callback: Callable[[int, int, str], Awaitable[None]],
         host_found_callback: Callable[[dict], Awaitable[None]],
+        timeout: float = 1.0,
     ):
         """Runs the scan loop asynchronously with bounded concurrency."""
         self.is_running = True
@@ -431,8 +467,8 @@ class NetworkScanner:
             self.is_running = False
             return
 
-        # Keep Windows subprocess concurrency gentle so the OS and cursor stay responsive
-        max_hosts = min(15 if IS_WINDOWS else 30, total_ips)
+        # Keep subprocess/socket concurrency gentle so the OS and UI stay responsive
+        max_hosts = min(15 if IS_WINDOWS else (20 if IS_ANDROID else 30), total_ips)
         host_sem = asyncio.Semaphore(max_hosts)
         port_sem = asyncio.Semaphore(15)
 
@@ -449,13 +485,13 @@ class NetworkScanner:
                 open_ports = []
 
                 if scan_mode in ("ping", "full"):
-                    active, rtt = await async_ping_ip(ip, timeout=1.0)
+                    active, rtt = await async_ping_ip(ip, timeout=timeout)
 
                 if not active and scan_mode in ("port_probe", "full"):
                     for p in (80, 443, 22, 445, 3389):
                         if self.cancel_requested:
                             break
-                        if await async_scan_port(ip, p, timeout=0.3):
+                        if await async_scan_port(ip, p, timeout=min(0.4, timeout)):
                             active = True
                             open_ports.append(p)
                             break
@@ -468,7 +504,7 @@ class NetworkScanner:
                         if self.cancel_requested:
                             return
                         async with port_sem:
-                            if not self.cancel_requested and await async_scan_port(ip, p, timeout=0.4):
+                            if not self.cancel_requested and await async_scan_port(ip, p, timeout=min(0.5, timeout)):
                                 open_ports.append(p)
 
                     if ports_to_check:

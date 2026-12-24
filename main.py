@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import scanner
 
-VERSION = "1.1.5"
+VERSION = "1.1.7"
 
 # Localization strings
 TRANSLATIONS = {
@@ -165,9 +165,11 @@ class SpyNetScanApp:
             self.default_start_ip = "192.168.1.1"
             self.default_end_ip = "192.168.1.254"
             
-        # Non-deprecated Clipboard service mounting
+        # Non-deprecated Clipboard & UrlLauncher service mounting
         self.clipboard = ft.Clipboard()
         page.services.append(self.clipboard)
+        self.url_launcher = ft.UrlLauncher()
+        page.services.append(self.url_launcher)
         
         # Load persisted settings
         self.load_settings()
@@ -339,8 +341,10 @@ class SpyNetScanApp:
             label=self.t("start_ip_label"),
             value=self.saved_start_ip,
             hint_text=self.t("start_ip_hint"),
-            border_color=ft.Colors.GREY_700,
-            focused_border_color=ft.Colors.GREEN_ACCENT_400,
+            border=ft.OutlineInputBorder(
+                border_radius=6,
+                side=ft.BorderSide(width=1, color=ft.Colors.GREY_700),
+            ),
             text_size=11,
             height=36,
             content_padding=ft.Padding.symmetric(vertical=2, horizontal=8),
@@ -351,8 +355,10 @@ class SpyNetScanApp:
             label=self.t("end_ip_label"),
             value=self.saved_end_ip,
             hint_text=self.t("end_ip_hint"),
-            border_color=ft.Colors.GREY_700,
-            focused_border_color=ft.Colors.GREEN_ACCENT_400,
+            border=ft.OutlineInputBorder(
+                border_radius=6,
+                side=ft.BorderSide(width=1, color=ft.Colors.GREY_700),
+            ),
             text_size=11,
             height=36,
             content_padding=ft.Padding.symmetric(vertical=2, horizontal=8),
@@ -363,8 +369,10 @@ class SpyNetScanApp:
             label=self.t("ports_label"),
             value=self.saved_ports,
             hint_text=self.t("ports_hint"),
-            border_color=ft.Colors.GREY_700,
-            focused_border_color=ft.Colors.GREEN_ACCENT_400,
+            border=ft.OutlineInputBorder(
+                border_radius=6,
+                side=ft.BorderSide(width=1, color=ft.Colors.GREY_700),
+            ),
             text_size=11,
             height=36,
             content_padding=ft.Padding.symmetric(vertical=2, horizontal=8),
@@ -513,8 +521,10 @@ class SpyNetScanApp:
             label=self.t("filter_label"),
             hint_text=self.t("filter_hint"),
             prefix_icon=ft.Icons.SEARCH,
-            border_color=ft.Colors.GREY_700,
-            focused_border_color=ft.Colors.CYAN_400,
+            border=ft.OutlineInputBorder(
+                border_radius=6,
+                side=ft.BorderSide(width=1, color=ft.Colors.GREY_700),
+            ),
             text_size=11,
             height=34,
             content_padding=ft.Padding.symmetric(vertical=4, horizontal=10),
@@ -705,14 +715,14 @@ class SpyNetScanApp:
                 controls=[
                     ft.Text(self.t("about_creator"), size=12),
                     ft.TextButton(
-                        "spyalekos",
-                        on_click=lambda e: self.page.launch_url("https://github.com/spyalekos"),
+                        "Spyalekos",
+                        on_click=lambda e: self.page.run_task(self.url_launcher.launch_url, "https://github.com/spyalekos"),
                         style=ft.ButtonStyle(padding=0),
                     )
                 ],
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
-            margin=ft.margin.Margin(top=15),
+            margin=ft.Margin.only(top=15),
         )
         dlg = ft.AlertDialog(
             title=ft.Text(self.t("about_title"), weight=ft.FontWeight.BOLD),
@@ -753,11 +763,12 @@ class SpyNetScanApp:
             pass
 
     def show_snackbar(self, message: str, color=None):
-        self.page.snack_bar = ft.SnackBar(
-            content=ft.Text(message, color=ft.Colors.WHITE),
-            bgcolor=color or ft.Colors.BLUE_GREY_800
+        self.page.show_dialog(
+            ft.SnackBar(
+                content=ft.Text(message, color=ft.Colors.WHITE),
+                bgcolor=color or ft.Colors.BLUE_GREY_800,
+            )
         )
-        self.page.snack_bar.open = True
         self.page.update()
 
     async def update_progress_async(self, current, total, current_ip):
@@ -840,9 +851,9 @@ class SpyNetScanApp:
         self.page.update()
         
         self._last_progress_update = 0.0
-        self.page.run_task(self.run_scan_async, target_ports, scan_mode)
+        self.page.run_task(self.run_scan_async, target_ports, scan_mode, timeout)
 
-    async def run_scan_async(self, target_ports, scan_mode):
+    async def run_scan_async(self, target_ports, scan_mode, timeout=1.0):
         start_time = time.time()
 
         async def progress_cb(current, total, current_ip):
@@ -857,6 +868,7 @@ class SpyNetScanApp:
             scan_mode=scan_mode,
             progress_callback=progress_cb,
             host_found_callback=host_found_cb,
+            timeout=timeout,
         )
 
         elapsed = time.time() - start_time
@@ -1004,12 +1016,13 @@ class SpyNetScanApp:
 
 
 def main(page: ft.Page):
-    # Close PyInstaller splash screen if running as a bundle
-    try:
-        import pyi_splash
-        pyi_splash.close()
-    except ImportError:
-        pass
+    # Close PyInstaller splash screen if running as a Windows bundle
+    if os.name == "nt":
+        try:
+            import pyi_splash
+            pyi_splash.close()
+        except Exception:
+            pass
 
     # Enable nice theme properties
     page.title = "SpyNetScan"
